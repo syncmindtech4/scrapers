@@ -1,20 +1,28 @@
 /**
- * 1_fuzu_uganda.js  (v8 — Fixed networkidle timeout & error handling)
- * Fuzu Uganda jobs — https://www.fuzu.com/uganda/job
+ * fuzu_ea.js (v9 — Multi-country, preserves all v8 logic)
+ * Fuzu East Africa — Uganda & Kenya
  *
- * v8 changes:
- * - Replaced "networkidle" with "domcontentloaded" to prevent timeouts
- *   caused by Fuzu's background websockets/analytics.
- * - Wrapped page.goto in try/catch so a timeout on page 2 doesn't crash
- *   the script and lose the jobs already scraped from page 1.
+ * v9 changes:
+ * - Wrapped the existing v8 scraper in a country loop
+ * - BASE_URL is now parameterized per country
+ * - ALL original extraction logic, error handling, and paywall stripping preserved
  */
+const { matchSector } = require("./generic_engine");
+const GOOD_TYPE =
+  /^(full[- ]?time|part[- ]?time|contract|internship|temporary|permanent|freelance|volunteer)$/i;
+const CITY_RE =
+  /(Kampala|Entebbe|Wakiso|Jinja|Mbarara|Gulu|Arua|Mbale|Lira|Hoima|Fort Portal|Mukono|Masaka|Nairobi|Mombasa|Kisumu|Nakuru|Eldoret|Thika|Kiambu|Machakos|Remote|Uganda|Kenya)/i;
 const {
   launchBrowser,
   blockHeavyResources,
   buildJobObject,
 } = require("../_utils");
 
-const BASE_URL = "https://www.fuzu.com/uganda/job";
+const COUNTRIES = {
+  Uganda: "https://www.fuzu.com/uganda/job",
+  Kenya: "https://www.fuzu.com/kenya/job",
+};
+
 const CARD_SELECTOR = "div.b2c-card";
 const MAX_DESC = 400;
 const MIN_PAGE_DELAY_MS = 3000;
@@ -63,7 +71,7 @@ async function extractListCards(page) {
   return page.evaluate(
     ({ CARD_SELECTOR, MAX_DESC }) => {
       const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
-      const stripBullet = (s) => clean(s).replace(/^[•·-–—\s]+/, "");
+      const stripBullet = (s) => clean(s).replace(/^[•·\-–—\s]+/, "");
       const stripHtml = (html) => {
         const d = document.createElement("div");
         d.innerHTML = html || "";
@@ -73,7 +81,7 @@ async function extractListCards(page) {
       const pickLink = (card) =>
         card.querySelector("h2 a[href]") ||
         card.querySelector("h3 a[href]") ||
-        card.querySelector('a[href*="/uganda/jobs/"]') ||
+        card.querySelector('a[href*="/jobs/"]') ||
         Array.from(card.querySelectorAll("a[href]")).find(
           (x) => clean(x.textContent).length > 3,
         ) ||
@@ -104,13 +112,13 @@ async function extractListCards(page) {
             lines.find((l) => re.test(l) && l.length <= maxLen) || "";
 
           const locRe =
-            /district|kampala|remote|wakiso|entebbe|gulu|mbarara|jinja|mukono|lira|arua|mbale|fort portal|buliisa|kyenjojo|ntungamo|ntungamu|outside uganda/i;
-          const location = find(locRe) || find(/uganda/i) || "Uganda";
+            /district|kampala|remote|wakiso|entebbe|gulu|mbarara|jinja|mukono|lira|arua|mbale|fort portal|buliisa|kyenjojo|ntungamo|ntungamu|outside uganda|nairobi|mombasa|kisumu|nakuru|eldoret|thika|machakos|kiambu|kajiado|outside kenya/i;
+          const location = find(locRe) || find(/uganda|kenya/i) || "";
           const type = find(
             /full[- ]?time|part[- ]?time|contract|internship|consultan|volunteer|temporary|permanent|fixed[- ]term/i,
             60,
           );
-          const amount = find(/ugx|ushs|usd|\$|salary/i, 60);
+          const amount = find(/ugx|ushs|usd|kes|ksh|\$|salary/i, 60);
           const timeEl = card.querySelector("time");
           const posted = timeEl
             ? timeEl.getAttribute("datetime") || clean(timeEl.textContent)
@@ -145,46 +153,39 @@ async function scrapeFuzuDetail(context, url) {
         const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
         const text = document.body.innerText;
 
-        // 1. Location (Look for "Location" label, ignore paywall)
         let location = "";
         const locMatch = text.match(/Location\s*[:\-]?\s*([^\n]+)/i);
         if (locMatch && !locMatch[1].includes("Join Fuzu")) {
-          location = locMatch[1].split("•")[0].trim(); // "Kampala • Uganda" -> "Kampala"
+          location = locMatch[1].split("•")[0].trim();
         }
 
-        // 2. Type (Look for "Contract Type", ignore paywall)
         let type = "";
         const typeMatch = text.match(/Contract Type\s*[:\-]?\s*([^\n]+)/i);
         if (typeMatch && !typeMatch[1].includes("Join Fuzu"))
           type = typeMatch[1].trim();
 
-        // 3. Amount (Look for "Salary", ignore paywall)
         let amount = "";
         const amtMatch = text.match(/Salary\s*[:\-]?\s*([^\n]+)/i);
         if (amtMatch && !amtMatch[1].includes("Join Fuzu"))
           amount = amtMatch[1].trim();
 
-        // 4. Sector (Look for "Industry" or breadcrumb format "Uganda/Kampala/Sector")
         let sector = "";
         const sectorMatch = text.match(/Industry\s*[:\-]?\s*([^\n]+)/i);
         if (sectorMatch && !sectorMatch[1].includes("Join Fuzu")) {
           sector = sectorMatch[1].trim();
         } else {
-          // Breadcrumb fallback: "Uganda/Kampala/Sales, marketing, promotion"
           const bcMatch = text.match(
-            /Uganda\s*\/\s*[^\/\n]+\s*\/\s*([A-Za-z\s,]+?)(?:\n|Optica|International|Retail|Education|Manufacturing|Health|Finance|IT|Agriculture|Construction|Transport|Energy|Telecom|Government|NGO|Hospitality|Real Estate|Legal|Admin|Sales|Marketing)/m,
+            /(?:Uganda|Kenya)\s*\/\s*[^\/\n]+\s*\/\s*([A-Za-z\s,]+?)(?:\n|Optica|International|Retail|Education|Manufacturing|Health|Finance|IT|Agriculture|Construction|Transport|Energy|Telecom|Government|NGO|Hospitality|Real Estate|Legal|Admin|Sales|Marketing)/m,
           );
           if (bcMatch) sector = bcMatch[1].trim();
         }
 
-        // 5. Employer (Look for Company name before industry tags like "Retail + 2 more")
         let employer = "";
         const empMatch = text.match(
-          /([A-Z][a-zA-Z\s\.\-\&]+(?:Limited|University|Company|Group|Ltd|Inc|Bank|Foundation|Institute|Hospital|School|Ministry|NGO|International|Global|Uganda|Africa|Partners|Consulting|Services|Solutions|Technologies|Media|Council|Commission|Authority|Agency|Trust|Fund))\s*(?:Retail|Education|Manufacturing|Health|Finance|IT|Agriculture|Construction|Transport|Energy|Telecom|Government|NGO|Hospitality|Real Estate|Legal|Admin|Sales|Marketing)/,
+          /([A-Z][a-zA-Z\s\.\-\&]+(?:Limited|University|Company|Group|Ltd|Inc|Bank|Foundation|Institute|Hospital|School|Ministry|NGO|International|Global|Uganda|Kenya|Africa|Partners|Consulting|Services|Solutions|Technologies|Media|Council|Commission|Authority|Agency|Trust|Fund))\s*(?:Retail|Education|Manufacturing|Health|Finance|IT|Agriculture|Construction|Transport|Energy|Telecom|Government|NGO|Hospitality|Real Estate|Legal|Admin|Sales|Marketing)/,
         );
         if (empMatch) employer = empMatch[1].trim();
 
-        // Fallback employer: look for "About the company" or similar
         if (!employer) {
           const aboutComp = text.match(
             /About the (?:company|employer|organization)\s*[:\-]?\s*([^\n]+)/i,
@@ -192,7 +193,6 @@ async function scrapeFuzuDetail(context, url) {
           if (aboutComp) employer = aboutComp[1].trim();
         }
 
-        // 6. Description (Text after "About the job" or "Description")
         let desc = "";
         const descMatch = text.match(
           /About the job(?:.*?Description)?(.*?)(?:Qualifications|Requirements|Responsibilities|How to Apply|Sign in and Apply|Job details|Company)/is,
@@ -206,7 +206,6 @@ async function scrapeFuzuDetail(context, url) {
           );
           if (meta) desc = clean(meta.getAttribute("content"));
         }
-        // Strip paywall text from description
         desc = desc
           .replace(/Join Fuzu to view all job details.*/gi, "")
           .replace(/Sign in and Apply.*/gi, "")
@@ -224,36 +223,31 @@ async function scrapeFuzuDetail(context, url) {
       { MAX_DESC },
     );
   } catch (e) {
-    return null; // Fallback to list data
+    return null;
   } finally {
     await page.close();
   }
 }
 
-// FIXED loadPage function
 async function loadPage(page, url, label) {
   try {
-    // FIX 1: Use domcontentloaded. Fuzu's websockets/analytics block networkidle.
     const response = await page.goto(url, {
       waitUntil: "domcontentloaded",
       timeout: 30000,
     });
     const status = response ? response.status() : null;
-
     await page.waitForSelector(CARD_SELECTOR, { timeout: 15000 });
     await page.waitForTimeout(500);
     return { ok: true, status };
   } catch (e) {
-    // FIX 2: Catch the timeout error here so it doesn't crash the main scrape() function
     console.error(
-      `[fuzu_uganda] ${label} failed to load or find cards: ${e.message.split("\n")[0]}`,
+      `[fuzu] ${label} failed to load or find cards: ${e.message.split("\n")[0]}`,
     );
     return { ok: false, status: null };
   }
 }
 
-async function scrape() {
-  const { browser, context } = await launchBrowser();
+async function scrapeCountry(browser, context, country, baseUrl) {
   const allRaw = [];
   const seenUrls = new Set();
 
@@ -261,20 +255,22 @@ async function scrape() {
     const page = await context.newPage();
     await blockHeavyResources(page);
 
-    // PHASE 1: list pagination
-    const first = await loadPage(page, BASE_URL, "page 1");
-    if (!first.ok) return [];
+    const first = await loadPage(page, baseUrl, `${country} page 1`);
+    if (!first.ok) {
+      await page.close();
+      return [];
+    }
 
     const maxPage = Math.min(await detectMaxPage(page), MAX_PAGES_HARD_CAP);
-    console.error(`[fuzu_uganda] detected ${maxPage} list page(s)`);
+    console.error(`[fuzu:${country}] detected ${maxPage} list page(s)`);
 
     let { jobs, firstCardHtml, cardCount } = await extractListCards(page);
     console.error(
-      `[fuzu_uganda] page 1: ${cardCount} cards in DOM, ${jobs.length} extracted`,
+      `[fuzu:${country}] page 1: ${cardCount} cards in DOM, ${jobs.length} extracted`,
     );
     if (jobs.length === 0 && cardCount > 0 && firstCardHtml) {
       console.error(
-        "[DEBUG_FUZU] cards exist but no link matched. First card HTML:\n",
+        `[DEBUG_FUZU:${country}] cards exist but no link matched. First card HTML:\n`,
         firstCardHtml,
       );
     }
@@ -288,19 +284,21 @@ async function scrape() {
 
     for (let p = 2; p <= maxPage; p++) {
       await sleep(randomDelay());
-      const result = await loadPage(page, `${BASE_URL}?page=${p}`, `page ${p}`);
-
-      // If page 2+ fails, we just break the loop and keep the jobs we already have!
+      const result = await loadPage(
+        page,
+        `${baseUrl}?page=${p}`,
+        `${country} page ${p}`,
+      );
       if (!result.ok) {
         console.error(
-          `[fuzu_uganda] page ${p} failed. Stopping pagination, but keeping ${allRaw.length} jobs from previous pages.`,
+          `[fuzu:${country}] page ${p} failed. Keeping ${allRaw.length} jobs.`,
         );
         break;
       }
 
       const ex = await extractListCards(page);
       console.error(
-        `[fuzu_uganda] page ${p}: ${ex.cardCount} cards in DOM, ${ex.jobs.length} extracted`,
+        `[fuzu:${country}] page ${p}: ${ex.cardCount} cards, ${ex.jobs.length} extracted`,
       );
       if (ex.jobs.length === 0) break;
       if (ex.jobs[0].href === prevFirstHref) break;
@@ -314,55 +312,84 @@ async function scrape() {
 
     await page.close();
     console.error(
-      `[fuzu_uganda] total unique jobs to fetch details for: ${allRaw.length}`,
+      `[fuzu:${country}] total unique jobs: ${allRaw.length}. Fetching details...`,
     );
     if (allRaw.length === 0) return [];
 
-    // PHASE 2: concurrent detail enrichment
     const details = new Array(allRaw.length).fill(null);
     let nextIdx = 0;
     async function worker() {
       while (nextIdx < allRaw.length) {
         const i = nextIdx++;
         details[i] = await scrapeFuzuDetail(context, allRaw[i].href);
-        await new Promise((r) => setTimeout(r, DETAIL_DELAY_MS));
+        await sleep(DETAIL_DELAY_MS);
       }
     }
     await Promise.all(Array.from({ length: DETAIL_CONCURRENCY }, worker));
 
-    // PHASE 3: merge
     return allRaw.map((r, i) => {
       const d = details[i] || {};
-      return buildJobObject({
-        title: r.title,
-        location:
-          d.location && d.location !== "Uganda"
-            ? d.location
-            : r.location || "Uganda",
-        industry_sector:
-          d.industry_sector && d.industry_sector !== "Not Specified"
-            ? d.industry_sector
+      return Object.assign(
+        buildJobObject({
+          title: r.title,
+          location:
+            d.location && d.location !== country
+              ? d.location
+              : r.location || country,
+          // If Fuzu's paywall caused a weird sector (like "." or a long sentence), use our AI matcher instead
+          industry_sector: (() => {
+            const s = d.industry_sector || "";
+            return s && s.length <= 40 && !/[.?]$/.test(s)
+              ? s
+              : matchSector(r.title, d.description || r.desc || "");
+          })(),
+          type: GOOD_TYPE.test((d.type || r.type || "").trim())
+            ? d.type || r.type
             : "Not Specified",
-        type:
-          d.type && d.type !== "Not Specified"
-            ? d.type
-            : r.type || "Not Specified",
-        amount:
-          d.amount && d.amount !== "Not Disclosed"
-            ? d.amount
-            : r.amount || "Not Disclosed",
-        time_added: toIso(r.posted),
-        description:
-          d.description && d.description !== "Not Specified"
-            ? d.description
-            : r.desc || "Not Specified",
-        url_link: r.href,
-        employer: d.employer || "Not Specified",
-      });
+          amount: /ugx|ushs|kes|ksh|usd|\$|\d/i.test(d.amount || r.amount || "")
+            ? d.amount || r.amount
+            : "Not Disclosed",
+          location: (() => {
+            const m = ((d.location || "") + " " + (r.location || "")).match(
+              CITY_RE,
+            );
+            return m ? m[1] : country;
+          })(),
+          time_added: (() => {
+            const t = Date.parse(r.posted || "");
+            return isNaN(t)
+              ? new Date().toISOString()
+              : new Date(t).toISOString();
+          })(),
+          description:
+            d.description && d.description !== "Not Specified"
+              ? d.description
+              : r.desc || "Not Specified",
+          url_link: r.href,
+          employer: d.employer || "Not Specified",
+        }),
+        { country },
+      );
     });
   } catch (err) {
-    console.error("[fuzu_uganda] scrape failed:", err.message);
+    console.error(`[fuzu:${country}] scrape failed:`, err.message);
     return [];
+  }
+}
+
+async function scrape() {
+  const { browser, context } = await launchBrowser();
+  try {
+    const all = [];
+    for (const [country, baseUrl] of Object.entries(COUNTRIES)) {
+      try {
+        const jobs = await scrapeCountry(browser, context, country, baseUrl);
+        all.push(...jobs);
+      } catch (e) {
+        console.error(`[fuzu:${country}] failed:`, e.message);
+      }
+    }
+    return all;
   } finally {
     await browser.close();
   }

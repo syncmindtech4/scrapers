@@ -37,24 +37,33 @@ async function scrapeCountry(context, country, slug) {
         .goto(url, { waitUntil: "networkidle", timeout: 30000 })
         .catch(() => {});
       await sleep(2000);
+      // const found = await listPage.evaluate(() =>
+      //   Array.from(document.querySelectorAll("a"))
+      //     .filter((a) => {
+      //       const t = a.textContent.trim(),
+      //         h = a.href || "";
+      //       return (
+      //         t.length > 25 &&
+      //         t.length < 200 &&
+      //         h.split("/").length > 4 &&
+      //         !h.includes("/duty_stations/") &&
+      //         !h.includes("/organizations/") &&
+      //         !h.includes("/tags/")
+      //       );
+      //     })
+      //     .map((a) => ({
+      //       url: a.href,
+      //       title: a.textContent.trim().replace(/\s+/g, " "),
+      //     })),
+      // );
       const found = await listPage.evaluate(() =>
-        Array.from(document.querySelectorAll("a"))
-          .filter((a) => {
-            const t = a.textContent.trim(),
-              h = a.href || "";
-            return (
-              t.length > 25 &&
-              t.length < 200 &&
-              h.split("/").length > 4 &&
-              !h.includes("/duty_stations/") &&
-              !h.includes("/organizations/") &&
-              !h.includes("/tags/")
-            );
-          })
+        Array.from(document.querySelectorAll('a[href*="/vacancies/"]'))
+          .filter((a) => /\/vacancies\/\d+/.test(a.href))
           .map((a) => ({
-            url: a.href,
+            url: a.href.split("?")[0],
             title: a.textContent.trim().replace(/\s+/g, " "),
-          })),
+          }))
+          .filter((j) => j.title.length > 5 && j.title.length < 200),
       );
       let newOnes = 0;
       for (const j of found)
@@ -83,12 +92,28 @@ async function scrapeCountry(context, country, slug) {
           waitUntil: "domcontentloaded",
           timeout: 20000,
         });
+        // details[i] = await page.evaluate(() => {
+        //   const text = document.body.innerText;
+        //   const org = text.match(/Organization[:\s]+([^\n]+)/i);
+        //   return {
+        //     employer: org ? org[1].trim() : "UN Agency",
+        //     description: text.substring(0, 2500),
+        //   };
+        // });
         details[i] = await page.evaluate(() => {
-          const text = document.body.innerText;
-          const org = text.match(/Organization[:\s]+([^\n]+)/i);
+          const text = document.body.innerText || "";
+          if (
+            /oops! something went wrong|unable to process your request/i.test(
+              text,
+            )
+          )
+            return null;
+          const org = text.match(/^Organization:\s*(.+)$/m);
+          const start = text.search(/^Organization:/m);
+          const body = start > -1 ? text.slice(start) : text;
           return {
-            employer: org ? org[1].trim() : "UN Agency",
-            description: text.substring(0, 2500),
+            employer: org ? org[1].trim().slice(0, 120) : "",
+            description: body.replace(/\s+/g, " ").trim().slice(0, 2500),
           };
         });
       } catch (e) {
@@ -110,7 +135,7 @@ async function scrapeCountry(context, country, slug) {
       buildJobObject({
         title: j.title,
         url_link: j.url,
-        employer: d.employer || "UN Agency",
+        employer: d.employer || "Not Specified",
         description: desc.substring(0, MAX_DESC) || "Not Specified",
         location: country,
         industry_sector: sector,

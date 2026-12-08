@@ -1,117 +1,186 @@
 /**
- * 4_qsourcing_servtec.js (v3 — Paginated + Detail Enriched)
- * Q-Sourcing Servtec jobs — https://qsourcing.com/jobs-in-uganda/
+ * 4_qsourcing_servtec.js (v6 — multi-country + hygiene + dedupe + employer recovery + age gate)
+ * Q-Sourcing Servtec — UG / KE / TZ / RW / SS job boards
  *
- * v3 changes:
- * - Added pagination loop to capture jobs from all available pages.
- * - Uses a Set to deduplicate jobs across pages.
- * - Retains the regex-based detail page enrichment to extract hidden
- *   Employers ("Our client X") and Sectors ("in the X sector").
+ * v5: global URL dedupe in scrape() (fixes "ON CONFLICT DO UPDATE ... second time")
+ * v6: (A) recover named client from "On behalf of our client X"
+ *     (B) reject truncated employer fragments ("H3SE (Health", "Rules and Specifications (CR")
+ *     (C) drop listings older than MAX_AGE_DAYS + strip recurring boilerplate from description
  */
 const {
   launchBrowser,
   blockHeavyResources,
   buildJobObject,
+  normalizeCountry,
 } = require("../_utils");
+const { matchSector } = require("./generic_engine");
 
-const LIST_URL = "https://qsourcing.com/jobs-in-uganda/";
+const COUNTRIES = {
+  Uganda: "https://qsourcing.com/jobs-in-uganda/",
+  Kenya: "https://qsourcing.com/jobs-in-kenya/",
+  Tanzania: "https://qsourcing.com/jobs-in-tanzania/",
+  Rwanda: "https://qsourcing.com/jobs-in-rwanda/",
+  "South Sudan": "https://qsourcing.com/jobs-in-south-sudan/",
+};
+const PREFIX_COUNTRY = {
+  QSSU: "Uganda",
+  QSSK: "Kenya",
+  QSTL: "Tanzania",
+  QSSR: "Rwanda",
+  QSSS: "South Sudan",
+};
+const CITIES = [
+  "Kampala",
+  "Entebbe",
+  "Wakiso",
+  "Jinja",
+  "Mbarara",
+  "Gulu",
+  "Arua",
+  "Mbale",
+  "Lira",
+  "Hoima",
+  "Fort Portal",
+  "Mukono",
+  "Masaka",
+  "Namanve",
+  "Kapeeka",
+  "Nairobi",
+  "Mombasa",
+  "Kisumu",
+  "Nakuru",
+  "Eldoret",
+  "Thika",
+  "Dar es Salaam",
+  "Dodoma",
+  "Arusha",
+  "Mwanza",
+  "Mbeya",
+  "Kigali",
+  "Juba",
+];
+const GOOD_TYPE =
+  /^(full[- ]?time|part[- ]?time|contract|internship|temporary|freelance|volunteer|permanent)$/i;
 const DETAIL_CONCURRENCY = 3;
 const DETAIL_DELAY_MS = 600;
-const MAX_DESC = 600;
-const MAX_PAGES = 15; // Safety cap to prevent infinite loops
+const MAX_DESC = 1200;
+const MAX_PAGES = 5;
+const MAX_AGE_DAYS = 120; // v6 (C): skip listings older than this
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
+// one canonical form per job URL (no query string, no trailing slash)
+const canonicalUrl = (u) => (u || "").split("?")[0].replace(/\/+$/, "");
+
+function canonCity(text) {
+  const t = (text || "").toLowerCase();
+  return CITIES.find((c) => t.includes(c.toLowerCase())) || null;
+}
+
+function validEmployer(e) {
+  const r = clean(e);
+  if (!r || r.length < 3 || r.length > 70) return "";
+  // v6 (B): reject truncated fragments and mid-sentence captures
+  if ((r.match(/\(/g) || []).length !== (r.match(/\)/g) || []).length)
+    return "";
+  if (/^[a-z]/.test(r)) return "";
+  if (/\b(and|of|for|the|in|with|to)$/i.test(r)) return "";
+  if (/\.\s/.test(r)) return "";
+  if (/^(the|a|an|we|our|this|not specified|our client)/i.test(r)) return "";
+  if (
+    /\b(is|are|seeking|looking|requires|shall|will)\b/i.test(r) &&
+    !/\b(Ltd|Limited|Group|Bank|Company|Services|Solutions|Holdings|International|Organisation|Organization|Council|Commission|Authority|Agency|Institute|Hospital|School|University|Ministry|Foundation|Trust|Fund|PLC|Inc)\b/i.test(
+      r,
+    )
+  )
+    return "";
+  return r;
+}
+
+function toIso(v) {
+  const t = Date.parse(v || "");
+  return isNaN(t) ? new Date().toISOString() : new Date(t).toISOString();
+}
 
 async function scrapeDetail(context, url) {
   const page = await context.newPage();
   try {
     await blockHeavyResources(page);
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
-
     await page
       .waitForSelector(".job_description, .entry-content, main, article", {
         timeout: 10000,
       })
       .catch(() => {});
-
     return await page.evaluate(
       ({ MAX_DESC }) => {
         const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
-
-        const descEl = document.querySelector(
+        const el = document.querySelector(
           ".job_description, .entry-content, main article, .job-details, .content",
         );
-        let fullText = descEl
-          ? clean(descEl.innerText)
+        const fullText = el
+          ? clean(el.innerText)
           : clean(document.body.innerText);
 
-        // 1. Extract Employer
-        let employer = "Not Specified";
+        let employer = "";
 
-        // Pattern A: "Our client [Name], in the..."
-        const clientMatch = fullText.match(
-          /our client[,:\s]+([A-Z][A-Za-z0-9\s\.\-\&\(\)]+?)(?:,\s*in the|\s+is\s+looking|\s+in\s+the|\s+is\s+a)/i,
+        // v6 (A): named client — "On behalf of our client Total Energies, we are looking..."
+        const behalf = fullText.match(
+          /on behalf of our client[,\s]+([A-Z][A-Za-z0-9&.\-' ]{2,50}?)(?=\s*,|\s+we\b|\s+is\b|\s+in\b|\.)/i,
         );
-        if (clientMatch) {
-          let name = clientMatch[1].trim();
-          if (!/^(in the|a leading|an|a|in|one of)/i.test(name)) {
-            employer = name;
-          }
-        }
+        if (behalf) employer = behalf[1];
 
-        // Pattern B: "Company: [Name]"
-        if (employer === "Not Specified") {
-          const compMatch = fullText.match(
-            /Company[:\s]+([A-Z][A-Za-z0-9\s\.\-\&\(\)]+)/,
+        if (!employer) {
+          const client = fullText.match(
+            /our client[,:\s]+([A-Z][A-Za-z0-9\s.\-&()]{2,60}?)(?:,\s*in the|\s+is\s+looking|\s+in\s+the|\s+is\s+a)/i,
           );
-          if (compMatch) employer = compMatch[1].trim();
+          if (client) employer = client[1];
         }
-
-        // Pattern C: "Job purpose [Company Name] sells/operates/is..." (Catches Mapalo Pads!)
-        if (employer === "Not Specified") {
-          const jobPurposeMatch = fullText.match(
-            /Job purpose\s+([A-Z][A-Za-z0-9\s\.\-\&\(\)]+?)(?:\s+sells|\s+operates|\s+is\s+a|\s+is\s+an|\s+is\s+the|\s+provides|\s+offers|\.)/i,
+        if (!employer) {
+          const c = fullText.match(
+            /Company[:\s]+([A-Z][A-Za-z0-9\s.\-&()]{2,60})/,
           );
-          if (jobPurposeMatch) {
-            let name = jobPurposeMatch[1].trim();
-            // Filter out false positives like "The role", "We", "This"
-            if (
-              !/^(the|a|an|we|our|this|the role|the successful)/i.test(name)
-            ) {
-              employer = name;
-            }
-          }
+          if (c) employer = c[1];
         }
-
-        // Pattern D: "Client Profile: [Name]" or "About the Company"
-        if (employer === "Not Specified") {
-          const profileMatch = fullText.match(
-            /(?:Client Profile|About the Company|About our client|Company Profile)[:\s]+([A-Z][A-Za-z0-9\s\.\-\&\(\)]+?)(?:\.|\n)/i,
+        if (!employer) {
+          const p = fullText.match(
+            /Job purpose\s+([A-Z][A-Za-z0-9\s.\-&()]{2,60}?)(?:\s+sells|\s+operates|\s+is\s+a|\s+is\s+an|\s+provides|\s+offers|\.)/i,
           );
-          if (profileMatch) employer = profileMatch[1].trim();
+          if (p) employer = p[1];
+        }
+        if (!employer) {
+          const p = fullText.match(
+            /(?:Client Profile|About the Company|About our client|Company Profile)[:\s]+([A-Z][A-Za-z0-9\s.\-&()]{2,60}?)(?:\.|\n)/i,
+          );
+          if (p) employer = p[1];
         }
 
-        // 2. Extract Industry Sector
-        let sector = "Not Specified";
-        const sectorMatch = fullText.match(
-          /in the ([A-Za-z0-9\s\-\(\)]+?)(?:\s+sector|\s+industry)/i,
+        let sector = "";
+        const s = fullText.match(
+          /in the ([A-Za-z0-9\s\-()]{2,40}?)(?:\s+sector|\s+industry)/i,
         );
-        if (sectorMatch) {
-          sector = sectorMatch[1].trim();
-          sector = sector.charAt(0).toUpperCase() + sector.slice(1); // Capitalize
-        }
-        if (sector === "Not Specified") {
-          const indMatch = fullText.match(
-            /Industry[:\s]+([A-Za-z0-9\s\-\(\)]+)/i,
-          );
-          if (indMatch) sector = indMatch[1].trim();
+        if (s) sector = s[1];
+        if (!sector) {
+          const i = fullText.match(/Industry[:\s]+([A-Za-z0-9\s\-()]{2,40})/i);
+          if (i) sector = i[1];
         }
 
-        // 3. Clean up description
-        let description = fullText.slice(0, MAX_DESC);
+        // v6 (C): strip recurring boilerplate AFTER employer extraction
+        const description = fullText
+          .replace(
+            /Q[\s-]?Sourcing (?:Tanzania )?Limited[^.]*?South Sudan\.\s*/gi,
+            "",
+          )
+          .replace(
+            /^(?:Full Time|Part Time|Contract)?\s*[A-Za-z ,]*?Posted \d+ \w+ ago\s*/i,
+            "",
+          )
+          .replace(/^Website\s+Q[\s-]?SOURCING[^\n]*?(?=About this job)/i, "");
 
         return {
-          description: description || "Not Specified",
-          employer: employer,
-          industry_sector: sector,
+          employerRaw: clean(employer),
+          sectorRaw: clean(sector),
+          description: clean(description).slice(0, MAX_DESC) || "Not Specified",
         };
       },
       { MAX_DESC },
@@ -123,158 +192,176 @@ async function scrapeDetail(context, url) {
   }
 }
 
-async function scrape() {
-  const { browser, context } = await launchBrowser();
+async function scrapeCountry(context, country, listUrl) {
   const listPage = await context.newPage();
   await blockHeavyResources(listPage);
-
-  let allCards = [];
-  const seenUrls = new Set();
-
+  const cards = [];
+  const seen = new Set();
   try {
-    await listPage.goto(LIST_URL, {
+    await listPage.goto(listUrl, {
       waitUntil: "domcontentloaded",
       timeout: 30000,
     });
-    let currentPage = 1;
-
-    while (currentPage <= MAX_PAGES) {
-      console.error(`[qsourcing] scraping list page ${currentPage}...`);
+    let page = 1;
+    while (page <= MAX_PAGES) {
       await listPage
         .waitForSelector("li.job_listing", { timeout: 15000 })
         .catch(() => {});
-
       const { jobs, nextPageUrl } = await listPage.evaluate(() => {
-        const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
-
-        const cards = Array.from(document.querySelectorAll("li.job_listing"));
-        const jobs = cards
+        const jobs = Array.from(document.querySelectorAll("li.job_listing"))
           .map((card) => {
             const a = card.querySelector("a");
-            const url = a ? a.href : "";
             const h3 = card.querySelector("h3");
-            const title = h3 ? h3.textContent.trim() : "";
-            const companyEl = card.querySelector(".company");
-            const company = companyEl ? companyEl.textContent.trim() : "";
-            const locationEl = card.querySelector(".location");
-            const location = locationEl ? locationEl.textContent.trim() : "";
-            const typeEl = card.querySelector(".job-type");
-            const type = typeEl ? typeEl.textContent.trim() : "";
-            const timeEl = card.querySelector("time");
-            const datetime = timeEl ? timeEl.getAttribute("datetime") : "";
-            return { title, company, location, type, datetime, url };
+            const get = (sel) => {
+              const e = card.querySelector(sel);
+              return e ? e.textContent.trim() : "";
+            };
+            const t = card.querySelector("time");
+            return {
+              title: h3 ? h3.textContent.trim() : "",
+              company: get(".company"),
+              location: get(".location"),
+              type: get(".job-type"),
+              datetime: t
+                ? t.getAttribute("datetime") || t.textContent.trim()
+                : "",
+              url: a ? a.href.split("?")[0].replace(/\/+$/, "") : "",
+            };
           })
           .filter((j) => j.url && j.title);
-
-        // Find the "Next" page link
-        let nextPageUrl = "";
-        const nextLink = document.querySelector(
+        let next = document.querySelector(
           '.pagination .next a, a.next, .job_listings_pagination .next a, a[rel="next"], .nav-next a',
         );
-        if (nextLink && nextLink.href) {
-          nextPageUrl = nextLink.href;
-        } else {
-          // Fallback: look for a link with text "Next" or "»"
-          const allLinks = Array.from(document.querySelectorAll("a"));
-          const nextByText = allLinks.find((a) =>
+        if (!next)
+          next = Array.from(document.querySelectorAll("a")).find((a) =>
             /next|»|›/i.test(a.textContent.trim()),
           );
-          if (nextByText && nextByText.href) nextPageUrl = nextByText.href;
-        }
-
-        return { jobs, nextPageUrl };
+        return { jobs, nextPageUrl: next && next.href ? next.href : "" };
       });
-
-      let newCount = 0;
-      for (const j of jobs) {
-        if (!seenUrls.has(j.url)) {
-          seenUrls.add(j.url);
-          allCards.push(j);
-          newCount++;
+      let added = 0;
+      for (const j of jobs)
+        if (!seen.has(j.url)) {
+          seen.add(j.url);
+          cards.push(j);
+          added++;
         }
-      }
-
       console.error(
-        `[qsourcing] page ${currentPage}: found ${jobs.length} jobs, ${newCount} new. Total: ${allCards.length}`,
+        `[qsourcing:${country}] page ${page}: ${jobs.length} jobs, ${added} new`,
       );
-
-      // Stop if no new jobs or no next page link
-      if (newCount === 0 || !nextPageUrl) {
-        console.error(
-          "[qsourcing] no more pages or no new jobs. Stopping pagination.",
-        );
-        break;
-      }
-
-      // Navigate to next page
+      if (!added || !nextPageUrl) break;
       await listPage.goto(nextPageUrl, {
         waitUntil: "domcontentloaded",
         timeout: 30000,
       });
-      await new Promise((r) => setTimeout(r, 1500)); // Polite delay
-      currentPage++;
+      await sleep(1500);
+      page++;
     }
-
+  } finally {
     await listPage.close();
+  }
+
+  console.error(
+    `[qsourcing:${country}] ${cards.length} unique jobs. Fetching details...`,
+  );
+  const details = new Array(cards.length).fill(null);
+  let next = 0;
+  async function worker() {
+    while (next < cards.length) {
+      const i = next++;
+      details[i] = await scrapeDetail(context, cards[i].url);
+      await sleep(DETAIL_DELAY_MS);
+    }
+  }
+  await Promise.all(Array.from({ length: DETAIL_CONCURRENCY }, worker));
+
+  let stale = 0; // v6 (C)
+  const mapped = cards
+    .map((j, i) => {
+      // v6 (C): drop dead listings before they reach the DB
+      const posted = Date.parse(j.datetime || "");
+      if (!isNaN(posted) && (Date.now() - posted) / 86400000 > MAX_AGE_DAYS) {
+        stale++;
+        return null;
+      }
+
+      const d = details[i] || {};
+      const desc = d.description || "Not Specified";
+      const employer =
+        validEmployer(d.employerRaw) ||
+        validEmployer(j.company) ||
+        "Not Specified";
+      const prefix = (j.title.match(/^([A-Z]{4})-/) || [])[1];
+      const detected =
+        PREFIX_COUNTRY[prefix] || normalizeCountry(j.location, "") || country;
+      const location = canonCity(j.location + " " + desc) || detected;
+      const sector = matchSector(`${j.title} ${d.sectorRaw || ""}`, desc);
+      const type = GOOD_TYPE.test(clean(j.type))
+        ? clean(j.type)
+        : "Not Specified";
+      return Object.assign(
+        buildJobObject({
+          title: clean(j.title),
+          location,
+          industry_sector: sector,
+          type,
+          amount: "Not Disclosed",
+          time_added: toIso(j.datetime),
+          description: desc,
+          url_link: j.url,
+          employer,
+        }),
+        { country: detected },
+      );
+    })
+    .filter(Boolean);
+
+  if (stale)
     console.error(
-      `[qsourcing] total unique jobs found: ${allCards.length}. Fetching details...`,
+      `[qsourcing:${country}] dropped ${stale} listing(s) older than ${MAX_AGE_DAYS} days`,
     );
+  return mapped;
+}
 
-    // Concurrent detail scraping phase
-    const details = new Array(allCards.length).fill(null);
-    let next = 0;
-
-    async function worker() {
-      while (next < allCards.length) {
-        const i = next++;
-        details[i] = await scrapeDetail(context, allCards[i].url);
-        await new Promise((r) => setTimeout(r, DETAIL_DELAY_MS));
+async function scrape() {
+  const { browser, context } = await launchBrowser();
+  const all = [];
+  const seenUrl = new Set(); // GLOBAL across all countries
+  let dupes = 0;
+  try {
+    for (const [country, url] of Object.entries(COUNTRIES)) {
+      try {
+        const jobs = await scrapeCountry(context, country, url);
+        let added = 0;
+        for (const j of jobs) {
+          const key = canonicalUrl(j.url_link);
+          if (!key || seenUrl.has(key)) {
+            dupes++;
+            continue; // first country wins
+          }
+          seenUrl.add(key);
+          all.push(j);
+          added++;
+        }
+        console.error(
+          `[qsourcing:${country}] +${added} unique (running total ${all.length})`,
+        );
+      } catch (e) {
+        console.error(`[qsourcing:${country}] failed:`, e.message);
       }
     }
-
-    await Promise.all(Array.from({ length: DETAIL_CONCURRENCY }, worker));
-
-    // Map to final schema
-    const results = allCards.map((j, i) => {
-      const d = details[i] || {
-        description: "Not Specified",
-        employer: "Not Specified",
-        industry_sector: "Not Specified",
-      };
-      const finalEmployer =
-        d.employer !== "Not Specified"
-          ? d.employer
-          : j.company || "Not Specified";
-
-      return buildJobObject({
-        title: j.title,
-        location: j.location || "Not Specified",
-        industry_sector: d.industry_sector,
-        type: j.type || "Not Specified",
-        amount: "Not Disclosed",
-        time_added: j.datetime
-          ? `${j.datetime}T00:00:00.000Z`
-          : new Date().toISOString(),
-        description: d.description,
-        url_link: j.url,
-        employer: finalEmployer,
-      });
-    });
-
-    return results;
-  } catch (err) {
-    console.error("[qsourcing] scrape failed:", err.message);
-    return [];
+    console.error(
+      `[qsourcing] TOTAL unique: ${all.length} (${dupes} cross-country duplicates dropped)`,
+    );
+    return all;
   } finally {
     await browser.close();
   }
 }
 
 module.exports = { scrape };
-
 if (require.main === module) {
-  scrape().then((data) => {
-    console.log(JSON.stringify(data.slice(0, 2), null, 2));
-    console.log(`\n✅ Total jobs scraped: ${data.length}`);
+  scrape().then((d) => {
+    console.log(JSON.stringify(d.slice(0, 2), null, 2));
+    console.log(`\n✅ Total jobs scraped: ${d.length}`);
   });
 }

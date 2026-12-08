@@ -44,17 +44,19 @@ const ONLY = onlyArg
 
 // ----- Sources (ids match the `source` column in your jobs table) -----
 const SOURCES = [
-  { id: "fuzu", file: "./scrapers/fuzu_uganda" },
+  { id: "fuzu", file: "./scrapers/fuzu_ea" },
   { id: "brightermonday_ug", file: "./scrapers/brightermonday_ug" },
-  { id: "reliefweb", file: "./scrapers/reliefweb_uganda" },
+  { id: "reliefweb", file: "./scrapers/reliefweb_africa" },
   { id: "qsourcing", file: "./scrapers/qsourcing_servtec" },
   { id: "greatugandajobs", file: "./scrapers/great_uganda_jobs" },
   { id: "jobadverts", file: "./scrapers/jobadverts_ug" },
   { id: "unjobs", file: "./scrapers/unjobs" },
-  { id: "jobs_co", file: "./scrapers/jobs_co" },
+  { id: "jobs_co", file: "./scrapers/jobs_co_ug" },
   { id: "accaglobal", file: "./scrapers/accaglobal" },
   { id: "africacareers", file: "./scrapers/africacareers" },
   { id: "brightermonday_ea", file: "./scrapers/brightermonday_ea" },
+  { id: "myjobmag", file: "./scrapers/myjobmag_africa" },
+  { id: "jobnetafrica", file: "./scrapers/jobnetafrica" },
 ];
 
 const log = (msg) => console.log(msg);
