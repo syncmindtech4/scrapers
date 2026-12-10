@@ -57,6 +57,9 @@ const SOURCES = [
   { id: "brightermonday_ea", file: "./scrapers/brightermonday_ea" },
   { id: "myjobmag", file: "./scrapers/myjobmag_africa" },
   { id: "jobnetafrica", file: "./scrapers/jobnetafrica" },
+  { id: "careerpoint_ke", file: "./scrapers/careerpoint_ke" },
+  // { id: "zoomtanzania", file: "./scrapers/zoomtanzania" },
+  { id: "ajira_tz", file: "./scrapers/ajira_tz" },
 ];
 
 const log = (msg) => console.log(msg);
