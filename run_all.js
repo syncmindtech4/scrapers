@@ -60,6 +60,7 @@ const SOURCES = [
   { id: "careerpoint_ke", file: "./scrapers/careerpoint_ke" },
   // { id: "zoomtanzania", file: "./scrapers/zoomtanzania" },
   { id: "ajira_tz", file: "./scrapers/ajira_tz" },
+  { id: "jobinrwanda", file: "./scrapers/jobinrwanda" },
 ];
 
 const log = (msg) => console.log(msg);
